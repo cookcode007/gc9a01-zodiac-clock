@@ -31,6 +31,7 @@
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "esp_check.h"
 
@@ -281,6 +282,9 @@ static void draw_text(int x, int y, int scale, uint16_t c, const char *s)
 
 static uint32_t lcg(uint32_t *st) { *st = *st * 1664525u + 1013904223u; return *st >> 16; }
 static volatile int s_is_day = 0;
+static volatile int s_day_override = -1; /* -1 auto, 0 force night, 1 force day (BOOT short press) */
+static volatile int s_meteor_trigger = 0; /* BOOT double press */
+static volatile int s_provision_request = 0; /* BOOT long press */
 /* meteor parameters, configurable on the WiFi settings page, stored in NVS */
 static volatile int s_meteor_presets = 10;      /* 1..10 preset positions in use */
 static volatile int s_shower_interval_min = 5;  /* minutes between meteor showers */
@@ -320,6 +324,7 @@ static void render_scene(int frame)
         static uint32_t rng = 246813579u;
         double now_s = esp_timer_get_time() / 1000000.0;
         if (next_shower == 0) next_shower = now_s + s_shower_interval_min * 60.0;
+        if (s_meteor_trigger) { s_meteor_trigger = 0; next_shower = now_s; }
         if (now_s >= next_shower) {
             int span = s_shower_max - s_shower_min;
             int count = s_shower_min + (span > 0 ? (int)(lcg(&rng) % (span + 1)) : 0);
@@ -415,6 +420,7 @@ static void draw_clock(void)
         double sunset  = 720 - 4 * (121.47 - ha_deg) - eqtime + 480;
         double now_min = hh * 60 + mm;
         s_is_day = (now_min >= sunrise && now_min < sunset) ? 1 : 0;
+        if (s_day_override >= 0) s_is_day = s_day_override;
     }
     const int cx = 120, cy = 120;
 
@@ -873,6 +879,45 @@ static esp_err_t lcd_flush_fb(void)
     return err;
 }
 
+/* BOOT button (GPIO0): short=toggle day/night preview (auto->opposite->auto),
+ * double=meteor shower now, long 3s=clear WiFi creds and restart into provisioning */
+static void button_task(void *arg)
+{
+    gpio_config_t io = { .pin_bit_mask = 1ULL << 0, .mode = GPIO_MODE_INPUT,
+                         .pull_up_en = GPIO_PULLUP_ENABLE };
+    gpio_config(&io);
+    int prev = 1; int64_t press_us = 0, last_release_us = 0; int pending_single = 0;
+    while (1) {
+        int level = gpio_get_level(0);
+        int64_t now = esp_timer_get_time();
+        if (prev == 1 && level == 0) press_us = now;
+        if (prev == 0 && level == 1) {
+            int64_t held = now - press_us;
+            if (held >= 3000000) {
+                ESP_LOGI(TAG, "BOOT long press: provisioning");
+                s_provision_request = 1;
+            } else if (held >= 30000) {
+                if (pending_single && now - last_release_us < 400000) {
+                    pending_single = 0;
+                    if (s_is_day) s_day_override = 0; /* show night so shower is visible */
+                    s_meteor_trigger = 1;
+                    ESP_LOGI(TAG, "BOOT double press: meteor shower");
+                } else {
+                    pending_single = 1;
+                    last_release_us = now;
+                }
+            }
+        }
+        if (pending_single && level == 1 && now - last_release_us >= 400000) {
+            pending_single = 0;
+            s_day_override = (s_day_override < 0) ? (s_is_day ? 0 : 1) : -1;
+            ESP_LOGI(TAG, "BOOT short press: day_override=%d", s_day_override);
+        }
+        prev = level;
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "GC9A01 Christmas Eve scene start, SCL=GPIO%d SDA/MOSI=GPIO%d DC=GPIO%d CS=GPIO%d RST=GPIO%d",
@@ -887,8 +932,19 @@ void app_main(void)
 
     s_boot_us = esp_timer_get_time();
     xTaskCreate(wifi_task, "wifi", 8192, NULL, 5, NULL);
+    xTaskCreate(button_task, "button", 4096, NULL, 5, NULL);
     int frame = 0;
     while (1) {
+        if (s_provision_request) {
+            nvs_handle_t h;
+            if (nvs_open("wifi", NVS_READWRITE, &h) == ESP_OK) {
+                nvs_erase_key(h, "ssid");
+                nvs_erase_key(h, "pass");
+                nvs_commit(h);
+                nvs_close(h);
+            }
+            esp_restart();
+        }
         render_scene(frame++);
         draw_clock();
         ESP_ERROR_CHECK(lcd_flush_fb());
